@@ -5,9 +5,11 @@ managed_components/
 .vscode/
 .idea/
 
-# Generated repository-local links; canonical skill sources live in skills/.
-/.agents/skills/passport-develop
-/.agents/skills/passport-setup
-/.agents/skills/passport-build
-/.agents/skills/passport-device-test
-/.agents/skills/passport-debug
+# Local credentials (copy main/app_config.example.h and fill in real values).
+/main/app_config.h
+
+# Generated repository-local skill copies/links; canonical skill sources live in skills/.
+/.agents/skills/
+
+# Python bytecode from tools/ and tests/.
+__pycache__/
