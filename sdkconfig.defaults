@@ -33,6 +33,13 @@ CONFIG_LV_USE_CLIB_MALLOC=y
 # --- 系统 ---
 CONFIG_FREERTOS_HZ=1000
 
+# --- TLS:内网自签证书跳过服务端校验(伴读后端 wss)---
+# ⚠ 仅限内网部署的取舍:esp-tls 在无任何校验选项时会拒绝握手机制,
+#   这两个选项让 wss 客户端对自签服务端证书不做校验(无防中间人能力)。
+#   对外部署必须改为内置 CA/服务器证书校验(见 main/app_config.example.h)。
+CONFIG_ESP_TLS_INSECURE=y
+CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y
+
 # --- Bluetooth LE / NimBLE ---
 # ESP32-C3 仅支持 BLE；示例只启用单连接 peripheral 所需的最小 host 配置。
 CONFIG_BT_ENABLED=y

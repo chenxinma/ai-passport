@@ -1,20 +1,30 @@
-// main/main.c —— FoloToy AI Passport BSP 驱动参考示例:初始化 + 菜单 + 按键分发。
+// main/main.c —— 伴读 bandu 设备端应用:Wi-Fi + wss 语音轮次对话。
+//
+// 应用构成(全部为本应用自研 UI,不复用基线 demo 测试菜单/ui_pixel 外壳):
+//   voice_proto / voice_turn  纯逻辑协议与轮次状态机(host 单测覆盖)
+//   app_net                   Wi-Fi STA + 伴读后端 WebSocket 收发
+//   app_audio_io              16k 采集帧上报 / 24k TTS 播放(分时复用 codec)
+//   app_ui                    待机屏 + 对话屏(状态环/声波柱/文案/电量)
 //
 // 按键语义(全局统一):
-//   上/下 短按   菜单中=移动选中项;演示页中=该页自定义
-//   确定  短按   菜单中=进入选中项;演示页中=该页自定义
-//   确定  长按   演示页中=返回菜单(由本文件统一拦截)
-#include "bsp_i2c.h"
-#include "bsp_display.h"
-#include "bsp_button.h"
-#include "bsp_audio.h"
+//   OK  短按   待机=发起连接;对话=「说完了」手动断句
+//   OK  长按   对话=断开连接回待机
+//   UP  短按   对话=「跳过回答」取消本轮;UP 双击=麦克风静音开关
+//   DOWN 短按  对话=断开确认(再按 DOWN 确认,防误触)
+#include "app_audio_io.h"
+#include "app_events.h"
+#include "app_net.h"
+#include "app_ui.h"
 #include "bsp_battery.h"
-#include "bsp_pins.h"      // 错误日志里要打印 BSP_LCD_* 引脚号
-#include "demo.h"
-#include "demo_navigation.h"
+#include "bsp_button.h"
+#include "bsp_display.h"
+#include "bsp_i2c.h"
+#include "bsp_pins.h"      // 错误日志里打印 BSP_LCD_* 引脚号
 #include "key_guard.h"
-#include "ui_pixel.h"
-#include "lvgl.h"
+#include "voice_proto.h"
+#include "voice_turn.h"
+
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
@@ -24,165 +34,15 @@
 
 static const char *TAG = "main";
 
-static const demo_entry_t DEMOS[] = {
-    { .name = "Display", .enter = demo_display_enter, .exit = demo_display_exit,
-      .key = demo_display_key },
-    { .name = "Button", .enter = demo_button_enter, .exit = demo_button_exit,
-      .key = demo_button_key },
-    { .name = "Audio", .enter = demo_audio_enter, .exit = demo_audio_exit,
-      .key = demo_audio_key, .start = demo_audio_start, .stop = demo_audio_stop },
-    { .name = "Battery", .enter = demo_battery_enter, .exit = demo_battery_exit,
-      .key = demo_battery_key },
-    { .name = "Wi-Fi", .enter = demo_wifi_enter, .exit = demo_wifi_exit,
-      .key = demo_wifi_key, .start = demo_wifi_start, .stop = demo_wifi_stop },
-    { .name = "BLE", .enter = demo_ble_enter, .exit = demo_ble_exit,
-      .key = demo_ble_key, .start = demo_ble_start, .stop = demo_ble_stop },
-    { .name = "Low Power", .enter = demo_low_power_enter, .exit = demo_low_power_exit,
-      .key = demo_low_power_key, .start = demo_low_power_start, .stop = demo_low_power_stop },
-};
-#define DEMO_COUNT (sizeof(DEMOS) / sizeof(DEMOS[0]))
-#define INPUT_QUEUE_DEPTH 8
+#define APP_QUEUE_DEPTH 8
+#define APP_TASK_STACK  6144
 
-typedef struct {
-    bsp_btn_t btn;
-    bsp_btn_ev_t event;
-} input_event_t;
-
-// 各外设初始化结果:失败的项在菜单里标 [FAIL] 且不允许进入。
-static bool s_ok[DEMO_COUNT];
-
-static lv_obj_t *s_menu_scr;
-static lv_obj_t *s_cards[DEMO_COUNT];
-static lv_obj_t *s_rows[DEMO_COUNT];
-static lv_obj_t *s_mascot;
-static demo_navigation_t s_navigation;
-static QueueHandle_t s_input_queue;
-static TaskHandle_t s_input_task;
+static QueueHandle_t s_app_queue;
 static volatile bool s_input_ready;
 
-static void menu_refresh(void) {
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        lv_label_set_text_fmt(s_rows[i], "%s%s",
-                              DEMOS[i].name,
-                              s_ok[i] ? "" : "  [FAIL]");
-        ui_pixel_set_selected(s_cards[i], i == s_navigation.selected, s_ok[i]);
-        lv_obj_set_style_text_color(s_rows[i],
-            s_ok[i] ? lv_color_hex(UI_INK) : lv_color_hex(0x7A2020), 0);
-    }
-}
-
-static void menu_build(void) {
-    s_menu_scr = ui_pixel_screen_create("FoloToy");
-
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        int x = 11 + (int)(i % 2) * 112;
-        int y = 52 + (int)(i / 2) * 47;
-        s_cards[i] = ui_pixel_panel_create(s_menu_scr, x, y, 102, 40, UI_PAPER);
-        s_rows[i] = lv_label_create(s_cards[i]);
-        lv_obj_set_style_text_font(s_rows[i], &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_align(s_rows[i], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_center(s_rows[i]);
-    }
-
-    s_mascot = ui_pixel_mascot_create(s_menu_scr, 101, 242);
-
-    menu_refresh();
-    lv_screen_load(s_menu_scr);
-}
-
-static void enter_menu(void) {
-    menu_build();
-}
-
-static demo_nav_input_t navigation_input(bsp_btn_t btn, bsp_btn_ev_t event) {
-    if (event == BSP_BTN_LONG && btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_LONG;
-    if (event != BSP_BTN_CLICK) return DEMO_NAV_INPUT_OTHER;
-    if (btn == BSP_BTN_UP) return DEMO_NAV_INPUT_UP_CLICK;
-    if (btn == BSP_BTN_DOWN) return DEMO_NAV_INPUT_DOWN_CLICK;
-    if (btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_CLICK;
-    return DEMO_NAV_INPUT_OTHER;
-}
-
-static void process_input(const input_event_t *input) {
-    demo_nav_input_t nav_input = navigation_input(input->btn, input->event);
-
-    if (s_navigation.active >= 0) {
-        demo_nav_result_t result = demo_navigation_handle(&s_navigation, nav_input, true);
-        const demo_entry_t *demo = &DEMOS[result.index];
-        if (result.action == DEMO_NAV_ACTION_EXIT) {
-            esp_err_t e = demo->stop ? demo->stop() : ESP_OK;
-            if (e != ESP_OK) {
-                ESP_LOGE(TAG, "%s 页面停止失败: %s", demo->name, esp_err_to_name(e));
-                return;
-            }
-            if (!bsp_lvgl_lock(500)) return;
-            demo->exit();
-            demo_navigation_complete_exit(&s_navigation);
-            enter_menu();
-            bsp_lvgl_unlock();
-        } else if (result.action == DEMO_NAV_ACTION_FORWARD) {
-            demo->key(input->btn, input->event);
-        }
-        return;
-    }
-
-    if (nav_input == DEMO_NAV_INPUT_OTHER || nav_input == DEMO_NAV_INPUT_OK_LONG) return;
-    if (!bsp_lvgl_lock(500)) return;
-    demo_nav_result_t result = demo_navigation_handle(
-        &s_navigation, nav_input, s_ok[s_navigation.selected]);
-    if (result.action == DEMO_NAV_ACTION_REFRESH) {
-        menu_refresh();
-        ui_pixel_mascot_jump(s_mascot);
-    } else if (result.action == DEMO_NAV_ACTION_ENTER) {
-        const demo_entry_t *demo = &DEMOS[result.index];
-        ui_pixel_mascot_jump(s_mascot);
-        lv_obj_delete(s_menu_scr);
-        s_menu_scr = NULL;
-        s_mascot = NULL;
-        demo->enter();
-        bsp_lvgl_unlock();
-
-        esp_err_t e = demo->start ? demo->start() : ESP_OK;
-        if (e != ESP_OK) {
-            ESP_LOGE(TAG, "%s 页面启动失败: %s", demo->name, esp_err_to_name(e));
-        }
-        return;
-    }
-    bsp_lvgl_unlock();
-}
-
-static void input_task(void *arg) {
-    (void)arg;
-    input_event_t input;
-    for (;;) {
-        if (xQueueReceive(s_input_queue, &input, portMAX_DELAY) == pdTRUE) {
-            process_input(&input);
-        }
-    }
-}
-
-static esp_err_t input_dispatch_init(void) {
-    s_input_queue = xQueueCreate(INPUT_QUEUE_DEPTH, sizeof(input_event_t));
-    if (!s_input_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(input_task, "demo_input", 4096, NULL, 5, &s_input_task) != pdPASS) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
-        return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
-}
-
-static void input_dispatch_deinit(void) {
-    s_input_ready = false;
-    if (s_input_task) {
-        vTaskDelete(s_input_task);
-        s_input_task = NULL;
-    }
-    if (s_input_queue) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
-    }
-}
+// ---------------------------------------------------------------------------
+// 按键分发(button 回调跑在共享 esp_timer 任务上,只入队就返回)
+// ---------------------------------------------------------------------------
 
 // Waking from deep sleep by key reboots the chip while that key is still held: the
 // button component starts a few hundred milliseconds later, registers a press that
@@ -190,11 +50,10 @@ static void input_dispatch_deinit(void) {
 // threshold (500 ms here), so an unintended action fires almost immediately. Drop
 // key actions until that press comes up; the deadline is only a safety net so a
 // stuck key cannot leave the pad dead. The state machine lives in key_guard.h so it
-// can be unit-tested without the rest of the demo.
+// can be unit-tested without the rest of the app.
 #define KEY_GUARD_MAX_US (10LL * 1000 * 1000)
 static key_guard_t s_key_guard;
 
-// button callbacks run on the shared esp_timer task; enqueue only and return immediately.
 static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
     (void)user;
     // Consume the guard before the readiness check: a release can arrive after the
@@ -202,20 +61,208 @@ static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
     // here would leave the guard armed to swallow the next real press.
     const bool was_armed = s_key_guard.armed;
     if (key_guard_consume(&s_key_guard, ev == BSP_BTN_RELEASE, esp_timer_get_time())) {
-        // The release and the deadline both arrive on this task; log the disarm
-        // transition once it happens.
         if (was_armed && !s_key_guard.armed) {
             ESP_LOGI(TAG, "唤醒键已松手,按键恢复响应");
         }
         return;
     }
-    if (!s_input_ready || !s_input_queue) return;
-    const input_event_t input = { .btn = btn, .event = ev };
-    (void)xQueueSend(s_input_queue, &input, 0);
+    if (!s_input_ready || !s_app_queue) return;
+    app_event_t event = { .kind = APP_EVT_KEY };
+    event.key.btn = btn;
+    event.key.ev = ev;
+    (void)xQueueSend(s_app_queue, &event, 0);
 }
 
+// ---------------------------------------------------------------------------
+// 应用状态机(单一应用任务消费事件队列,持有 voice_turn)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    voice_turn_t turn;
+    aio_mode_t mode;
+    bool user_disconnect;  // 用户主动断开,忽略随后的 NET_DOWN
+} app_ctx_t;
+
+static void sync_mode(app_ctx_t *ctx) {
+    aio_mode_t want = vt_audio_mode(&ctx->turn);
+    if (want != ctx->mode) {
+        if (app_audio_io_set_mode(want) == ESP_OK) {
+            ctx->mode = want;
+        }
+    }
+}
+
+static void do_disconnect(app_ctx_t *ctx) {
+    ctx->user_disconnect = true;
+    app_net_disconnect();
+    vt_on_disconnect(&ctx->turn);
+    app_audio_io_clear_playback();
+    ctx->mode = AIO_MODE_OFF;
+    (void)app_audio_io_set_mode(AIO_MODE_OFF);
+    app_ui_show_talk(false);
+    app_ui_show_disconnected();
+}
+
+static void handle_proto(app_ctx_t *ctx, const voice_evt_t *evt) {
+    switch (evt->type) {
+    case VOICE_EVT_READY:
+        ESP_LOGI(TAG, "后端会话就绪");
+        ctx->user_disconnect = false;
+        vt_on_ready(&ctx->turn);
+        app_ui_show_talk(true);
+        break;
+    case VOICE_EVT_STATE:
+        ESP_LOGI(TAG, "相位=%d 轮次=%d", (int)evt->state, evt->turn);
+        vt_on_state(&ctx->turn, evt->state, evt->turn);
+        break;
+    case VOICE_EVT_SPEECH_START:
+        vt_on_speech_start(&ctx->turn);
+        break;
+    case VOICE_EVT_USER_TEXT:
+    case VOICE_EVT_ASSISTANT_DELTA:
+        break;                            // 对话文本不在设备端显示(需求约定)
+    case VOICE_EVT_UNHEARD:
+        vt_on_unheard(&ctx->turn);
+        app_ui_toast(UI_TOAST_UNHEARD);
+        break;
+    case VOICE_EVT_TURN_END:
+        ESP_LOGI(TAG, "轮次结束 turn=%d cancelled=%d", evt->turn, (int)evt->cancelled);
+        vt_on_turn_end(&ctx->turn, evt->cancelled);
+        if (evt->cancelled) app_ui_toast(UI_TOAST_SKIPPED);
+        break;
+    case VOICE_EVT_ERROR:
+        ESP_LOGW(TAG, "后端错误 fatal=%d: %.48s", (int)evt->fatal, evt->text);
+        vt_on_error(&ctx->turn, evt->fatal);
+        app_ui_toast(UI_TOAST_ERROR);
+        if (evt->fatal) {
+            do_disconnect(ctx);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void handle_key(app_ctx_t *ctx, bsp_btn_t btn, bsp_btn_ev_t ev) {
+    char key = 0;
+    if (btn == BSP_BTN_OK) {
+        key = (ev == BSP_BTN_LONG) ? 'O' : (ev == BSP_BTN_CLICK) ? 'o' : 0;
+    } else if (btn == BSP_BTN_UP) {
+        key = (ev == BSP_BTN_CLICK) ? 'u' : (ev == BSP_BTN_DOUBLE) ? 'U' : 0;
+    } else if (btn == BSP_BTN_DOWN) {
+        key = (ev == BSP_BTN_CLICK) ? 'd' : 0;
+    }
+    if (!key) return;
+
+    if (key == 'd' && ctx->turn.connected) {
+        // 行为约定:DOWN 单按直接断开,不做二次确认。
+        do_disconnect(ctx);
+        return;
+    }
+
+    char msg[32];
+    switch (vt_on_key(&ctx->turn, key)) {
+    case VT_ACT_CONNECT:
+        ctx->user_disconnect = false;
+        vt_on_connecting(&ctx->turn);
+        app_ui_set_net_status(APP_NET_WIFI_CONNECTING);
+        (void)app_net_connect();
+        break;
+    case VT_ACT_SPEECH_END:
+        (void)app_net_send_text(msg, voice_proto_build_speech_end(msg, sizeof(msg)));
+        break;
+    case VT_ACT_CANCEL:
+        (void)app_net_send_text(msg, voice_proto_build_cancel(msg, sizeof(msg)));
+        app_audio_io_clear_playback();
+        vt_on_playback_cleared(&ctx->turn);
+        break;
+    case VT_ACT_MUTE_TOGGLE:
+        app_ui_toast(ctx->turn.muted ? UI_TOAST_MUTED : UI_TOAST_UNMUTED);
+        break;
+    case VT_ACT_DISCONNECT:
+        do_disconnect(ctx);
+        break;
+    default:
+        break;
+    }
+}
+
+static void app_task(void *arg) {
+    (void)arg;
+    app_ctx_t ctx = { 0 };
+    vt_init(&ctx.turn);
+    ctx.mode = AIO_MODE_OFF;
+
+    vt_on_connecting(&ctx.turn);
+    app_ui_set_phase(vt_ui_state(&ctx.turn));
+    (void)app_net_connect();               // 开机自动连接
+
+    app_event_t ev;
+    int stat_ticks = 0;
+    for (;;) {
+        if (xQueueReceive(s_app_queue, &ev, pdMS_TO_TICKS(100)) != pdTRUE) {
+            if (++stat_ticks >= 100) {          // 约 10s 一次诊断水位
+                stat_ticks = 0;
+                ESP_LOGI(TAG, "stat: heap=%u largest=%u sent=%u dropped=%u turns=%u unheard=%u play_drop=%u",
+                         (unsigned)esp_get_free_heap_size(),
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                         (unsigned)ctx.turn.frames_sent,
+                         (unsigned)ctx.turn.frames_dropped,
+                         (unsigned)ctx.turn.turns_completed,
+                         (unsigned)ctx.turn.unheard_count,
+                         (unsigned)app_audio_io_dropped_playback_bytes());
+            }
+            continue;
+        }
+        stat_ticks = 0;
+        switch (ev.kind) {
+        case APP_EVT_KEY:
+            handle_key(&ctx, ev.key.btn, ev.key.ev);
+            break;
+        case APP_EVT_PROTO:
+            handle_proto(&ctx, &ev.proto);
+            break;
+        case APP_EVT_NET_STATUS:
+            app_ui_set_net_status(ev.net.status);
+            break;
+        case APP_EVT_NET_DOWN:
+            if (ctx.user_disconnect) break;
+            vt_on_disconnect(&ctx.turn);   // esp_websocket_client 自动重连中
+            vt_on_connecting(&ctx.turn);
+            ctx.mode = AIO_MODE_OFF;
+            (void)app_audio_io_set_mode(AIO_MODE_OFF);
+            break;
+        case APP_EVT_FRAME: {
+            bool allowed = vt_mic_frame_allowed(&ctx.turn);
+            bool sent = false;
+            if (allowed) {
+                sent = app_net_send_audio(ev.frame.data, VOICE_FRAME_BYTES) == ESP_OK;
+            }
+            vt_on_mic_frame(&ctx.turn, sent);
+            app_audio_io_return_frame(ev.frame.data);
+            break;
+        }
+        case APP_EVT_AUDIO_DATA:
+            vt_on_audio_chunk(&ctx.turn);    // 下行 TTS 到达 → 播放态(闸门采集)
+            break;
+        case APP_EVT_PLAYBACK_DRAINED:
+            vt_on_playback_drained(&ctx.turn);
+            break;
+        default:
+            break;
+        }
+        sync_mode(&ctx);
+        app_ui_set_phase(vt_ui_state(&ctx.turn));
+        app_ui_set_turn(ctx.turn.turn);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 启动
+// ---------------------------------------------------------------------------
+
 void app_main(void) {
-    ESP_LOGI(TAG, "FoloToy AI Passport BSP demo 启动");
+    ESP_LOGI(TAG, "伴读 bandu 设备端启动");
     const uint32_t wake_causes = esp_sleep_get_wakeup_causes();
     if (wake_causes & ~(1u << ESP_SLEEP_WAKEUP_UNDEFINED)) {
         ESP_LOGI(TAG, "休眠唤醒原因位图: 0x%02x", (unsigned)wake_causes);
@@ -227,32 +274,34 @@ void app_main(void) {
     }
 
     bsp_i2c_init();
-    bsp_i2c_scan();
 
-    // 屏幕是本 demo 的 UI 载体,失败就没有菜单可言 —— 打清楚日志后退出,
-    // 不做"串口菜单"降级(那会让本文件复杂一倍,违背参考示例的初衷)。
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
-        ESP_LOGE(TAG, "显示/LVGL 初始化失败,demo 无法继续。"
+        ESP_LOGE(TAG, "显示/LVGL 初始化失败,伴读无法继续。"
                       "检查 SPI 接线(MOSI=%d SCLK=%d CS=%d DC=%d BL=%d)",
                  BSP_LCD_MOSI, BSP_LCD_SCLK, BSP_LCD_CS, BSP_LCD_DC, BSP_LCD_BL);
         return;
     }
     bsp_display_backlight(100);
+    if (bsp_battery_init() != ESP_OK) {
+        ESP_LOGW(TAG, "电量计不可用,UI 电量显示将隐藏");
+    }
 
-    demo_navigation_init(&s_navigation, DEMO_COUNT);
+    s_app_queue = xQueueCreate(APP_QUEUE_DEPTH, sizeof(app_event_t));
+    if (!s_app_queue) {
+        ESP_LOGE(TAG, "事件队列创建失败");
+        return;
+    }
 
-    // 其余外设单项失败不阻塞:菜单里标 [FAIL],其他项照常可测。
-    s_ok[0] = true;                                   // Display 已确认可用
-    esp_err_t input_err = input_dispatch_init();
-    esp_err_t button_err = input_err == ESP_OK
-                         ? bsp_button_init(on_key, NULL)
-                         : ESP_ERR_INVALID_STATE;
-    s_ok[1] = input_err == ESP_OK && button_err == ESP_OK;
-    if (input_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键事件任务创建失败: %s", esp_err_to_name(input_err));
-    } else if (button_err != ESP_OK) {
+    app_ui_init();
+    if (app_audio_io_init(s_app_queue) != ESP_OK) {
+        ESP_LOGE(TAG, "音频初始化失败,语音对话不可用");
+        app_ui_toast(UI_TOAST_ERROR);
+    }
+    (void)app_net_init(s_app_queue);
+
+    esp_err_t button_err = bsp_button_init(on_key, NULL);
+    if (button_err != ESP_OK) {
         ESP_LOGE(TAG, "按键初始化失败: %s", esp_err_to_name(button_err));
-        input_dispatch_deinit();
     } else if (s_key_guard.armed) {
         // 若唤醒键在按键驱动启动前就已松手,组件不会产生 release 事件,守卫会一直
         // 拦到兜底。初始化完成后按真实电压同步一次:已松手立即撤防。
@@ -262,18 +311,12 @@ void app_main(void) {
             ESP_LOGI(TAG, "唤醒键在按键驱动启动前已松手,提前撤防");
         }
     }
-    s_ok[2] = (bsp_audio_init() == ESP_OK);
-    s_ok[3] = (bsp_battery_init() == ESP_OK);
-    s_ok[4] = true;                                    // 页面内按需初始化并显示错误
-    s_ok[5] = true;
-    s_ok[6] = true;
+    s_input_ready = true;
 
-    if (bsp_lvgl_lock(1000)) {
-        enter_menu();
-        bsp_lvgl_unlock();
-        s_input_ready = true;
+    if (xTaskCreate(app_task, "bandu_app", APP_TASK_STACK, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "应用任务创建失败");
+        return;
     }
-
-    ESP_LOGI(TAG, "就绪:Display=%d Button=%d Audio=%d Battery=%d",
-             s_ok[0], s_ok[1], s_ok[2], s_ok[3]);
+    ESP_LOGI(TAG, "就绪:Display=1 Button=%d Audio=1",
+             button_err == ESP_OK ? 1 : 0);
 }

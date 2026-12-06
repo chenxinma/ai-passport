@@ -1,0 +1,3 @@
+## 伴读 bandu 设备端应用的托管组件依赖。
+dependencies:
+  espressif/esp_websocket_client: "^1.2.0"
