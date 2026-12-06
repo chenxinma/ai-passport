@@ -17,6 +17,10 @@ Store reusable font files and generated font sources in `fonts/`.
 - Check Flash and internal-RAM impact before adding a font; the ESP32-C3 has no PSRAM.
 - Do not commit fonts whose license does not permit redistribution.
 
+| File | Size and format | Use and source |
+| --- | --- | --- |
+| [`fonts/app_font_16.c`](fonts/app_font_16.c) / [`fonts/app_font_24.c`](fonts/app_font_24.c) | LVGL bitmap sources, 16/24 px, 4 bpp | Generated subsets for the bandu voice companion application UI (`main/app_ui.c`); see [`fonts/README.md`](fonts/README.md) for the character inventory, conversion command, and the Apache-2.0 source font. |
+
 ## Images
 
 Store reusable source images and generated display assets in `images/`.

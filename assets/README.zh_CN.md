@@ -15,6 +15,10 @@
 - 添加字库前评估 Flash 与内部 RAM 影响；ESP32-C3 无 PSRAM。
 - 不提交许可不允许分发的字库。
 
+| 文件 | 尺寸与格式 | 用途与来源 |
+| --- | --- | --- |
+| [`fonts/app_font_16.c`](fonts/app_font_16.c) / [`fonts/app_font_24.c`](fonts/app_font_24.c) | LVGL 点阵字源，16/24 px，4 bpp | 伴读语音应用界面（`main/app_ui.c`）的字符子集生成物；字符清单、转换命令与 Apache-2.0 来源字体见 [`fonts/README.zh_CN.md`](fonts/README.zh_CN.md)。 |
+
 ## 图片（images）
 
 可复用的源图与生成的显示资产放在 `images/`。
